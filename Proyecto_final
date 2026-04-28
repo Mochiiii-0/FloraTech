@@ -1,0 +1,75 @@
+//Proyecto Final Smic
+
+#include <HardwareSerial.h>
+#include <DFRobotDFPlayerMini.h>
+
+HardwareSerial mySerial(2);
+DFRobotDFPlayerMini player;
+
+#define SENSOR_PIN 34
+
+int humedad = 0;
+int estadoAnterior = -1;
+
+void setup() {
+  Serial.begin(115200);
+
+  mySerial.begin(9600, SERIAL_8N1, 16, 17);
+
+  if (!player.begin(mySerial)) {
+    Serial.println("Error DFPlayer");
+    while (true);
+  }
+
+  player.volume(30);
+  Serial.println("Sistema listo");
+}
+
+int clasificarHumedad(int valor) {
+  /*clasifica el nivel de humedad en el suelo*/
+  if (valor > 3000) return 1;       // MUY SECO
+  else if (valor > 2000) return 2;  // SECO
+  else if (valor > 1000) return 3;  // BIEN
+  else return 4;                    // AHOGADA
+}
+
+void reproducirAudio(int estado) {
+  /*Reproduce el audio correspondiente para cada nivel de humedad*/
+  switch (estado) {
+    case 1:
+      Serial.println("MUY SECO - REGAR YA");
+      player.play(1);
+      break;
+
+    case 2:
+      Serial.println("SECO - REGAR");
+      player.play(2);
+      break;
+
+    case 3:
+      Serial.println("HUMEDAD PERFECTA");
+      player.play(3);
+      break;
+
+    case 4:
+      Serial.println("DEMASIADA AGUA");
+      player.play(4);
+      break;
+  }
+}
+
+void loop() {
+  humedad = analogRead(SENSOR_PIN);
+
+  Serial.print("Humedad: ");
+  Serial.println(humedad);
+
+  int estado = clasificarHumedad(humedad);
+
+  if (estado != estadoAnterior) {
+    reproducirAudio(estado);
+    estadoAnterior = estado;
+  }
+
+  delay(3000);
+}
