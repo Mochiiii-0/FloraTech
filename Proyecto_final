@@ -1,75 +1,100 @@
-//Proyecto Final Smic
+#include <ThingerESP32.h>
 
-#include <HardwareSerial.h>
-#include <DFRobotDFPlayerMini.h>
+// Datos de Thinger.io
+#define USERNAME "omanpaur8"
+#define DEVICE_ID "Planta_S3"
+#define DEVICE_CREDENTIAL "esp32123"
 
-HardwareSerial mySerial(2);
-DFRobotDFPlayerMini player;
+#define SSID "Santi"
+#define PASSWORD "Santi1234"
 
-#define SENSOR_PIN 34
+// Pines Puente H (Bomba)
+#define IN1 12
+#define IN2 13
+#define ENA 14 
 
-int humedad = 0;
-int estadoAnterior = -1;
+// Pines Sensor y Audio
+#define SOIL_PIN 4
+#define AUDIO_1 25 // "Tengo sed"
+#define AUDIO_2 26 // "Estoy bien"
+#define AUDIO_3 27 // "Audio extra / Alerta"
+
+ThingerESP32 thing(USERNAME, DEVICE_ID, DEVICE_CREDENTIAL);
+
+// Variables de control
+int humedadActual = 0;
+int umbralSed = 2500;
+unsigned long tiempoUltimaRevision = 0;
+const unsigned long SEIS_HORAS = 6 * 60 * 60 * 1000;
+void revisarPlanta() {
+    humedadActual = analogRead(SOIL_PIN);
+    
+    if (humedadActual > umbralSed) {
+        // ACCIÓN: TENGO SED
+        digitalWrite(AUDIO_1, HIGH); // Activa audio 1
+        delay(1000); 
+        digitalWrite(AUDIO_1, LOW);
+        
+        // ACTIVAR BOMBA (Puente H)
+        digitalWrite(IN1, HIGH);
+        digitalWrite(IN2, LOW);
+        analogWrite(ENA, 200); // Velocidad de la bomba
+        delay(3000);           // Riega por 3 segundos
+        
+        // DETENER BOMBA
+        digitalWrite(IN1, LOW);
+        digitalWrite(IN2, LOW);
+    } else {
+        // ACCIÓN: ESTOY BIEN
+        digitalWrite(AUDIO_2, HIGH);
+        delay(1000);
+        digitalWrite(AUDIO_2, LOW);
+    }
+}
 
 void setup() {
-  Serial.begin(115200);
+    // Configuración de pines
+    pinMode(IN1, OUTPUT);
+    pinMode(IN2, OUTPUT);
+    pinMode(ENA, OUTPUT);
+    pinMode(AUDIO_1, OUTPUT);
+    pinMode(AUDIO_2, OUTPUT);
+    pinMode(AUDIO_3, OUTPUT);
+    
+    thing.add_wifi(SSID, PASSWORD);
 
-  mySerial.begin(9600, SERIAL_8N1, 16, 17);
+    // Recursos para Thinger.io
+    thing["humedad"] >> [](pson& out) {
+        out = analogRead(SOIL_PIN);
+    };
 
-  if (!player.begin(mySerial)) {
-    Serial.println("Error DFPlayer");
-    while (true);
-  }
+    thing["umbral"] << [](pson& in) {
+        if(in.is_empty()) in = umbralSed;
+        else umbralSed = in;
+    };
 
-  player.volume(30);
-  Serial.println("Sistema listo");
-}
-
-int clasificarHumedad(int valor) {
-  /*clasifica el nivel de humedad en el suelo*/
-  if (valor > 3000) return 1;       // MUY SECO
-  else if (valor > 2000) return 2;  // SECO
-  else if (valor > 1000) return 3;  // BIEN
-  else return 4;                    // AHOGADA
-}
-
-void reproducirAudio(int estado) {
-  /*Reproduce el audio correspondiente para cada nivel de humedad*/
-  switch (estado) {
-    case 1:
-      Serial.println("MUY SECO - REGAR YA");
-      player.play(1);
-      break;
-
-    case 2:
-      Serial.println("SECO - REGAR");
-      player.play(2);
-      break;
-
-    case 3:
-      Serial.println("HUMEDAD PERFECTA");
-      player.play(3);
-      break;
-
-    case 4:
-      Serial.println("DEMASIADA AGUA");
-      player.play(4);
-      break;
-  }
+    // Botón para regar manualmente desde el celular
+    thing["regar_ahora"] << [](pson& in) {
+        if(in.is_empty()) return;
+        digitalWrite(IN1, HIGH);
+        digitalWrite(IN2, LOW);
+        analogWrite(ENA, 255);
+        delay(2000);
+        digitalWrite(IN1, LOW);
+    };
+    
+    // Primera revisión al encender
+    revisarPlanta();
 }
 
 void loop() {
-  humedad = analogRead(SENSOR_PIN);
+    thing.handle();
 
-  Serial.print("Humedad: ");
-  Serial.println(humedad);
-
-  int estado = clasificarHumedad(humedad);
-
-  if (estado != estadoAnterior) {
-    reproducirAudio(estado);
-    estadoAnterior = estado;
-  }
-
-  delay(3000);
+    unsigned long tiempoActual = millis();
+    
+    // Lógica de revisión cada 6 horas
+    if (tiempoActual - tiempoUltimaRevision >= SEIS_HORAS) {
+        tiempoUltimaRevision = tiempoActual;
+        revisarPlanta();
+    }
 }
