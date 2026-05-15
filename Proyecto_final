@@ -1,99 +1,269 @@
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
 #include <ThingerESP32.h>
+#include <ESP32Servo.h>
+// #include "DFRobotDFPlayerMini.h"  // [DFPLAYER] Descomentar cuando tengas la microSD 2-4GB
 
-// Datos de Thinger.io
-#define USERNAME "omanpaur8"
-#define DEVICE_ID "Planta_S3"
+// --- Thinger.io ---
+#define USERNAME          "Smic2026-1"
+#define DEVICE_ID         "esp32_OP"
 #define DEVICE_CREDENTIAL "esp32123"
+#define SSID              "Santi"
+#define PASSWORD          "Santi1234"
 
-#define SSID "Santi"
-#define PASSWORD "Santi1234"
-
-// Pines Puente H (Bomba)
-#define IN1 12
-#define IN2 13
-#define ENA 14 
-
-// Pines Sensor y Audio
-#define SOIL_PIN 4
-#define AUDIO_1 25 // "Tengo sed"
-#define AUDIO_2 26 // "Estoy bien"
-#define AUDIO_3 27 // "Audio extra / Alerta"
+// --- Pines ---
+#define IN1       12
+#define IN2       13
+#define ENA       14
+#define SOIL_PIN   4
+#define SERVO_PIN 32
+// #define DFPLAYER_RX 16  // [DFPLAYER] Pin RX del ESP32 → TX del DFPlayer
+// #define DFPLAYER_TX 17  // [DFPLAYER] Pin TX del ESP32 → RX del DFPlayer
 
 ThingerESP32 thing(USERNAME, DEVICE_ID, DEVICE_CREDENTIAL);
+Servo miServo;
 
-// Variables de control
-int humedadActual = 0;
-int umbralSed = 2500;
-unsigned long tiempoUltimaRevision = 0;
-const unsigned long SEIS_HORAS = 6 * 60 * 60 * 1000;
+// [DFPLAYER] Descomentar cuando tengas la microSD:
+// HardwareSerial mySoftwareSerial(2);
+// DFRobotDFPlayerMini mplayer;
+
+// --- Conexión ---
+bool estabaConectado = false;
+
+// --- Sensor ---
+int humedadActual     = 0;
+int UMBRAL_SED        = 1200;
+int UMBRAL_ENCHARCADO = 3800;
+
+// --- Revisión periódica ---
+unsigned long tiempoUltimaRevision     = 0;
+const unsigned long INTERVALO_REVISION = 60UL * 1000UL;  // 1 minuto
+
+// --- Bomba no bloqueante ---
+unsigned long bombaInicio   = 0;
+unsigned long bombaDuracion = 0;
+bool          bombaActiva   = false;
+
+// --- Servo no bloqueante ---
+int           servoPosActual = 0;
+int           servoDireccion = 1;
+unsigned long servoVelocidad = 15;
+unsigned long servoUltimoMov = 0;
+bool          servoMoviendo  = false;
+
+// =========================================================
+//  AUDIO — [DFPLAYER] Descomentar todo este bloque cuando tengas la microSD
+// =========================================================
+// void reproducirAudio(int indice) {
+//     mplayer.playFolder(1, indice);
+//     Serial.printf("[AUDIO] Reproduciendo pista %d\n", indice);
+// }
+// Pistas esperadas en la carpeta 01 de la microSD:
+//   001.mp3 → Alerta / Riego manual
+//   002.mp3 → Planta bien
+//   003.mp3 → Planta con sed
+//   004.mp3 → Planta encharcada
+
+// =========================================================
+//  BOMBA
+// =========================================================
+void detenerBomba() {
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, LOW);
+    ledcWrite(ENA, 0);
+    bombaActiva = false;
+    Serial.println("[BOMBA] Apagada.");
+}
+
+void activarBomba(int ms) {
+    digitalWrite(IN1, HIGH);
+    digitalWrite(IN2, LOW);
+    ledcWrite(ENA, 200);
+    bombaInicio   = millis();
+    bombaDuracion = (unsigned long)ms;
+    bombaActiva   = true;
+    Serial.printf("[BOMBA] Encendida por %d ms.\n", ms);
+}
+
+// =========================================================
+//  SERVO
+// =========================================================
+void iniciarServo(bool plantaFeliz) {
+    servoVelocidad = plantaFeliz ? 8 : 40;
+    servoPosActual = 0;
+    servoDireccion = 1;
+    servoMoviendo  = true;
+    miServo.attach(SERVO_PIN, 1000, 2000);
+    miServo.write(0);
+    Serial.printf("[SERVO] Iniciando barrido %s.\n", plantaFeliz ? "rapido" : "lento");
+}
+
+// =========================================================
+//  SENSOR — TEST
+// =========================================================
+void testSensor() {
+    int raw = analogRead(SOIL_PIN);
+    float porcentaje = 100.0 - ((float)raw / 4095.0 * 100.0);  // 0% = seco, 100% = húmedo
+
+    Serial.println("========== TEST SENSOR ==========");
+    Serial.printf("  Valor raw:    %d / 4095\n", raw);
+    Serial.printf("  Humedad:      %.1f%%\n", porcentaje);
+    Serial.printf("  Umbral sed:   %d  (%.1f%%)\n", UMBRAL_SED,   100.0 - ((float)UMBRAL_SED   / 4095.0 * 100.0));
+    Serial.printf("  Umbral enc.:  %d  (%.1f%%)\n", UMBRAL_ENCHARCADO, 100.0 - ((float)UMBRAL_ENCHARCADO / 4095.0 * 100.0));
+
+    if (raw < UMBRAL_SED)
+        Serial.println("  Estado:       SED");
+    else if (raw > UMBRAL_ENCHARCADO)
+        Serial.println("  Estado:       ENCHARCADA");
+    else
+        Serial.println("  Estado:       BIEN");
+    Serial.println("=================================");
+}
+
+// =========================================================
+//  LÓGICA DE PLANTA
+// =========================================================
 void revisarPlanta() {
     humedadActual = analogRead(SOIL_PIN);
-    
-    if (humedadActual > umbralSed) {
-        // ACCIÓN: TENGO SED
-        digitalWrite(AUDIO_1, HIGH); // Activa audio 1
-        delay(1000); 
-        digitalWrite(AUDIO_1, LOW);
-        
-        // ACTIVAR BOMBA (Puente H)
-        digitalWrite(IN1, HIGH);
-        digitalWrite(IN2, LOW);
-        analogWrite(ENA, 200); // Velocidad de la bomba
-        delay(3000);           // Riega por 3 segundos
-        
-        // DETENER BOMBA
-        digitalWrite(IN1, LOW);
-        digitalWrite(IN2, LOW);
+    float porcentaje = (float)humedadActual / 4095.0 * 100.0;
+
+    Serial.printf("[SISTEMA] Humedad: %d (%.1f%%) | Sed < %d | Encharcado > %d\n",
+    humedadActual, porcentaje, UMBRAL_SED, UMBRAL_ENCHARCADO);
+
+    if (humedadActual < UMBRAL_SED) {
+        Serial.println("[SISTEMA] Estado: SED -> Regando.");
+        // reproducirAudio(3);  // [DFPLAYER]
+        iniciarServo(false);
+        activarBomba(3000);
+
+    } else if (humedadActual > UMBRAL_ENCHARCADO) {
+        Serial.println("[SISTEMA] Estado: ENCHARCADA -> Sin riego.");
+        // reproducirAudio(4);  // [DFPLAYER]
+        iniciarServo(false);
+
     } else {
-        // ACCIÓN: ESTOY BIEN
-        digitalWrite(AUDIO_2, HIGH);
-        delay(1000);
-        digitalWrite(AUDIO_2, LOW);
+        Serial.println("[SISTEMA] Estado: BIEN.");
+        // reproducirAudio(2);  // [DFPLAYER]
+        iniciarServo(true);
     }
 }
 
+// =========================================================
+//  SETUP
+// =========================================================
 void setup() {
-    // Configuración de pines
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+    Serial.begin(115200);
+
+    // Bomba
     pinMode(IN1, OUTPUT);
     pinMode(IN2, OUTPUT);
-    pinMode(ENA, OUTPUT);
-    pinMode(AUDIO_1, OUTPUT);
-    pinMode(AUDIO_2, OUTPUT);
-    pinMode(AUDIO_3, OUTPUT);
-    
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, LOW);
+    ledcAttach(ENA, 1000, 8);
+    ledcWrite(ENA, 0);
+
+    // Servo
+    ESP32PWM::allocateTimer(1);
+    ESP32PWM::allocateTimer(2);
+    ESP32PWM::allocateTimer(3);
+    miServo.setPeriodHertz(50);
+    // attach se hace solo en iniciarServo()
+
+    // [DFPLAYER] Descomentar cuando tengas la microSD:
+    // mySoftwareSerial.begin(9600, SERIAL_8N1, DFPLAYER_RX, DFPLAYER_TX);
+    // if (!mplayer.begin(mySoftwareSerial)) {
+    //     Serial.println("[AUDIO] ERROR: DFPlayer no encontrado.");
+    // } else {
+    //     mplayer.volume(25);
+    //     Serial.println("[AUDIO] DFPlayer listo.");
+    // }
+
+    // Test inmediato del sensor al arrancar
+    delay(500);  // pequeña espera para que el ADC estabilice
+    testSensor();
+
+    // Thinger.io
     thing.add_wifi(SSID, PASSWORD);
 
-    // Recursos para Thinger.io
     thing["humedad"] >> [](pson& out) {
         out = analogRead(SOIL_PIN);
     };
 
-    thing["umbral"] << [](pson& in) {
-        if(in.is_empty()) in = umbralSed;
-        else umbralSed = in;
+    thing["umbral_sed"] << [](pson& in) {
+        if (in.is_empty()) in = UMBRAL_SED;
+        else               UMBRAL_SED = (int)in;
     };
 
-    // Botón para regar manualmente desde el celular
-    thing["regar_ahora"] << [](pson& in) {
-        if(in.is_empty()) return;
-        digitalWrite(IN1, HIGH);
-        digitalWrite(IN2, LOW);
-        analogWrite(ENA, 255);
-        delay(2000);
-        digitalWrite(IN1, LOW);
+    thing["umbral_encharcado"] << [](pson& in) {
+        if (in.is_empty()) in = UMBRAL_ENCHARCADO;
+        else               UMBRAL_ENCHARCADO = (int)in;
     };
-    
-    // Primera revisión al encender
-    revisarPlanta();
+
+    thing["regar_ahora"] << [](pson& in) {
+    if (in.is_empty()) {
+        in = false;        // valor por defecto para que Thinger lo muestre
+        return;
+    }
+    activarBomba(2000);
+    };
+
+    // Recurso para testear sensor manualmente desde Thinger.io
+    thing["test_sensor"] << [](pson& in) {
+    if (in.is_empty()) {
+        in = false;
+        return;
+    }
+    testSensor();
+};
+
+    Serial.println("[SISTEMA] Iniciado. Esperando conexion...");
 }
 
+// =========================================================
+//  LOOP
+// =========================================================
 void loop() {
     thing.handle();
 
+    // Bomba: apagado automático
+    if (bombaActiva && (millis() - bombaInicio >= bombaDuracion)) {
+        detenerBomba();
+    }
+
+    // Servo: un paso por iteración
+    if (servoMoviendo && (millis() - servoUltimoMov >= servoVelocidad)) {
+        servoUltimoMov  = millis();
+        servoPosActual += servoDireccion * 5;
+
+        if (servoPosActual >= 180) {
+            servoPosActual = 180;
+            servoDireccion = -1;
+        }
+        if (servoPosActual <= 0) {
+            servoPosActual = 0;
+            servoMoviendo  = false;
+            miServo.detach();
+            Serial.println("[SERVO] Barrido terminado.");
+        }
+
+        miServo.write(servoPosActual);
+    }
+
+    // Monitor de conexión
+    bool conectadoAhora = thing.is_connected();
+    if (conectadoAhora && !estabaConectado) {
+        Serial.println(">>> [CONEXION] ONLINE.");
+        estabaConectado      = true;
+        tiempoUltimaRevision = 0;  // revisión inmediata al conectar
+    } else if (!conectadoAhora && estabaConectado) {
+        Serial.println(">>> [CONEXION] OFFLINE.");
+        estabaConectado = false;
+    }
+
+    // Revisión periódica
     unsigned long tiempoActual = millis();
-    
-    // Lógica de revisión cada 6 horas
-    if (tiempoActual - tiempoUltimaRevision >= SEIS_HORAS) {
+    if (tiempoActual - tiempoUltimaRevision >= INTERVALO_REVISION) {
         tiempoUltimaRevision = tiempoActual;
         revisarPlanta();
     }
